@@ -1,0 +1,170 @@
+# SkyBook CD Pipeline - Infrastructure + Multi-Environment Deployment
+# Run manually or trigger after CI pipeline succeeds
+
+trigger: none
+
+resources:
+  pipelines:
+    - pipeline: ci
+      source: SkyBook-Airline-CI
+      trigger:
+        branches:
+          include:
+            - main
+            - dev
+            - release/*
+
+variables:
+  - group: skybook-pipeline-vars
+  - name: azureServiceConnection
+    value: SkyBook-Azure
+  - name: acrName
+    value: skybookacr
+  - name: aksClusterName
+    value: skybook-aks-prod
+  - name: resourceGroup
+    value: skybook-rg
+  - name: helmReleaseName
+    value: skybook-airline
+  - name: imageTag
+    value: $(resources.pipeline.ci.runID)
+
+stages:
+  - stage: CD_Infrastructure
+    displayName: 'Deploy Infrastructure (Bicep)'
+    condition: eq(variables['enableInfraDeploy'], 'true')
+    jobs:
+      - deployment: DeployInfra
+        environment: skybook-infrastructure
+        pool:
+          vmImage: ubuntu-latest
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+                - task: AzureCLI@2
+                  displayName: 'Deploy Bicep'
+                  inputs:
+                    azureSubscription: '$(azureServiceConnection)'
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      az group create --name $(resourceGroup) --location eastus
+                      az deployment group create \
+                        --resource-group $(resourceGroup) \
+                        --template-file infra/main.bicep \
+                        --parameters infra/main.bicepparam
+
+  - stage: CD_Dev
+    displayName: 'Deploy Dev'
+    dependsOn: CD_Infrastructure
+    condition: eq(variables['enableCdDeploy'], 'true')
+    jobs:
+      - deployment: DeployDev
+        environment: skybook-dev
+        pool:
+          vmImage: ubuntu-latest
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - template: .azure-pipelines/templates/deploy-helm.yml
+                  parameters:
+                    environment: dev
+                    imageTag: $(imageTag)
+                    acrName: $(acrName)
+                    azureServiceConnection: $(azureServiceConnection)
+                    resourceGroup: $(resourceGroup)
+                    aksName: $(aksClusterName)
+                    helmReleaseName: $(helmReleaseName)
+                    namespace: skybook-dev
+                - template: .azure-pipelines/templates/smoke-test.yml
+                  parameters:
+                    appUrl: $(devAppUrl)
+                    environment: dev
+
+  - stage: CD_QA
+    displayName: 'Deploy QA'
+    dependsOn: CD_Dev
+    condition: and(succeeded(), eq(variables['enableCdDeploy'], 'true'))
+    jobs:
+      - deployment: DeployQA
+        environment: skybook-qa
+        pool:
+          vmImage: ubuntu-latest
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - template: .azure-pipelines/templates/deploy-helm.yml
+                  parameters:
+                    environment: qa
+                    imageTag: $(imageTag)
+                    acrName: $(acrName)
+                    azureServiceConnection: $(azureServiceConnection)
+                    resourceGroup: $(resourceGroup)
+                    aksName: $(aksClusterName)
+                    helmReleaseName: $(helmReleaseName)
+                    namespace: skybook-qa
+                - template: .azure-pipelines/templates/integration-test.yml
+                  parameters:
+                    appUrl: $(qaAppUrl)
+                    environment: qa
+
+  - stage: CD_Production
+    displayName: 'Deploy Production (Approval Required)'
+    dependsOn: CD_QA
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    jobs:
+      - deployment: DeployProd
+        environment: skybook-production
+        pool:
+          vmImage: ubuntu-latest
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - template: .azure-pipelines/templates/deploy-helm-bluegreen.yml
+                  parameters:
+                    environment: prod
+                    imageTag: $(imageTag)
+                    acrName: $(acrName)
+                    azureServiceConnection: $(azureServiceConnection)
+                    resourceGroup: $(resourceGroup)
+                    aksName: $(aksClusterName)
+                    helmReleaseName: $(helmReleaseName)
+                    namespace: skybook-prod
+
+  - stage: Post_Deploy_Validation
+    displayName: 'Post-Deploy Validation'
+    dependsOn: CD_Production
+    jobs:
+      - job: Validate
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - template: .azure-pipelines/templates/post-deploy-validation.yml
+            parameters:
+              appUrl: $(prodAppUrl)
+              environment: production
+
+  - stage: Rollback
+    displayName: 'Rollback (Manual)'
+    condition: eq(variables['rollbackRequested'], 'true')
+    jobs:
+      - deployment: RollbackProd
+        environment: skybook-production
+        pool:
+          vmImage: ubuntu-latest
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - template: .azure-pipelines/templates/rollback.yml
+                  parameters:
+                    azureServiceConnection: $(azureServiceConnection)
+                    resourceGroup: $(resourceGroup)
+                    aksName: $(aksClusterName)
+                    helmReleaseName: $(helmReleaseName)
+                    namespace: skybook-prod

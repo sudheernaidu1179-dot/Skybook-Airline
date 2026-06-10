@@ -1,0 +1,33 @@
+# SonarCloud Quality Pipeline - Steps 6-7
+trigger: none
+
+variables:
+  - group: skybook-pipeline-vars
+
+stages:
+  - stage: SonarCloud
+    displayName: 'SonarCloud & Quality Gate'
+    jobs:
+      - job: Scan
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - checkout: self
+            fetchDepth: 0
+          - task: JavaToolInstaller@0
+            inputs:
+              versionSpec: '17'
+          - task: SonarCloudPrepare@3
+            inputs:
+              SonarCloud: 'SonarCloud'
+              organization: '$(sonarOrganization)'
+              scannerMode: 'Other'
+              extraProperties: |
+                sonar.projectKey=skybook_airline_booking
+                sonar.java.binaries=target/classes
+                sonar.coverage.jacoco.xmlReportPaths=target/site/jacoco/jacoco.xml
+          - script: mvn -B verify sonar:sonar -Dsonar.token=$(SONAR_TOKEN)
+            env:
+              SONAR_TOKEN: $(SONAR_TOKEN)
+          - task: SonarCloudPublish@3
+          - task: SonarCloudBuildBreaker@1

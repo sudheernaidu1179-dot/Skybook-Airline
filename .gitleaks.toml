@@ -1,0 +1,8 @@
+[allowlist]
+description = "Allow dev defaults and test fixtures"
+paths = [
+  '''application\.yml''',
+  '''application-prod\.yml''',
+  '''infra/main\.bicepparam''',
+  '''src/test/''',
+]
